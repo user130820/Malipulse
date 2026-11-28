@@ -1,0 +1,568 @@
+name: Build MaliPulse 1.16.5
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Build Mod
+        run: |
+          set -e
+          curl -sL https://services.gradle.org/distributions/gradle-8.8-bin.zip -o gradle.zip
+          unzip -q gradle.zip
+          export PATH="$PWD/gradle-8.8/bin:$PATH"
+
+          mkdir -p modbuild/src/stub/java/com/terraformersmc/modmenu/api
+          mkdir -p modbuild/src/main/java/dev/malipulse/{config,util,mixin}
+          mkdir -p modbuild/src/main/resources
+          cd modbuild
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx3G -Dfile.encoding=UTF-8
+          EOF
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  maven { url 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins { id 'fabric-loom' version '1.6.12' }
+          version = '1.0.0'
+          group = 'dev.malipulse'
+          base { archivesName = 'malipulse-fabric-1.16.5' }
+          repositories {
+              maven { url "https://maven.fabricmc.net/" }
+              mavenCentral()
+          }
+          sourceSets { stub }
+          dependencies {
+              minecraft "com.mojang:minecraft:1.16.5"
+              mappings "net.fabricmc:yarn:1.16.5+build.10:v2"
+              modImplementation "net.fabricmc:fabric-loader:0.15.11"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:0.42.0+1.16"
+              stubCompileOnly sourceSets.main.compileClasspath
+              compileOnly sourceSets.stub.output
+          }
+          tasks.withType(JavaCompile).configureEach {
+              it.options.encoding = "UTF-8"
+              it.options.release = 8
+          }
+          EOF
+
+          cat << 'EOF' > src/stub/java/com/terraformersmc/modmenu/api/ConfigScreenFactory.java
+          package com.terraformersmc.modmenu.api;
+          import net.minecraft.client.gui.screen.Screen;
+          @FunctionalInterface public interface ConfigScreenFactory<S extends Screen> { S create(Screen parent); }
+          EOF
+
+          cat << 'EOF' > src/stub/java/com/terraformersmc/modmenu/api/ModMenuApi.java
+          package com.terraformersmc.modmenu.api;
+          public interface ModMenuApi { default ConfigScreenFactory<?> getModConfigScreenFactory() { return s -> null; } }
+          EOF
+
+          cat << 'EOF' > src/main/resources/fabric.mod.json
+          {
+            "schemaVersion": 1, "id": "malipulse", "version": "1.0.0", "name": "MaliPulse Optimizer",
+            "description": "Оптимизация FPS, анимаций всех мобов, скорборда и анти-микрофриз для Mali-G68 / FCL.",
+            "authors": ["RequiemTarget"], "environment": "client",
+            "entrypoints": { "client": ["dev.malipulse.MaliPulseClient"], "modmenu": ["dev.malipulse.config.MaliPulseModMenu"] },
+            "mixins": ["malipulse.mixins.json"],
+            "depends": { "fabricloader": ">=0.12.0", "minecraft": "1.16.x" }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/resources/malipulse.mixins.json
+          {
+            "required": true, "minVersion": "0.8", "package": "dev.malipulse.mixin", "compatibilityLevel": "JAVA_8",
+            "client": [
+              "ClientPlayNetworkHandlerMixin", "ClientWorldMixin", "EntityRenderDispatcherMixin", "GameRendererMixin",
+              "InGameHudMixin", "ItemEntityRendererMixin", "ItemRendererMixin", "LivingEntityRendererMixin",
+              "ParticleManagerMixin", "SkullOverlayEntityModelMixin", "TextRendererMixin"
+            ],
+            "injectors": { "defaultRequire": 1 }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/MaliPulseClient.java
+          package dev.malipulse;
+          import dev.malipulse.config.MaliPulseConfig;
+          import net.fabricmc.api.ClientModInitializer;
+          public class MaliPulseClient implements ClientModInitializer {
+              public static MaliPulseConfig CONFIG = MaliPulseConfig.load();
+              @Override public void onInitializeClient() { CONFIG = MaliPulseConfig.load(); }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/util/RenderContext.java
+          package dev.malipulse.util;
+          import it.unimi.dsi.fastutil.objects.Object2IntLinkedOpenHashMap;
+          import net.minecraft.entity.EquipmentSlot;
+          import net.minecraft.entity.decoration.ArmorStandEntity;
+          import net.minecraft.scoreboard.ScoreboardObjective;
+          import net.minecraft.text.*;
+          import net.minecraft.util.Identifier;
+          import java.util.*;
+          public class RenderContext {
+              public static double currentEntityDistSq = 0.0D;
+              public static boolean isRenderingOtherEntity = false;
+              public static long lastSoundTick = -1, lastParticleTick = -1, lastScoreboardUpdateTick = -100;
+              public static int particlesThisTick = 0, cachedScoreboardMaxWidth = 0;
+              public static final Map<Identifier, Integer> SOUND_COUNTS = new HashMap<>();
+              public static final Object2IntLinkedOpenHashMap<StringVisitable> VISITABLE_WIDTH_CACHE = new Object2IntLinkedOpenHashMap<>(512);
+              public static final Object2IntLinkedOpenHashMap<String> STRING_WIDTH_CACHE = new Object2IntLinkedOpenHashMap<>(512);
+              static { VISITABLE_WIDTH_CACHE.defaultReturnValue(-1); STRING_WIDTH_CACHE.defaultReturnValue(-1); }
+              public static final List<CachedScoreLine> CACHED_SCOREBOARD_LINES = new ArrayList<>();
+              public static OrderedText cachedScoreboardTitle = null;
+              public static ScoreboardObjective lastObjective = null;
+              public static class CachedScoreLine {
+                  public final OrderedText name; public final String scoreStr; public final int scoreWidth;
+                  public CachedScoreLine(OrderedText n, String s, int w) { name = n; scoreStr = s; scoreWidth = w; }
+              }
+              public static boolean isPureTextHologram(ArmorStandEntity s) {
+                  return s.isInvisible() && s.getEquippedStack(EquipmentSlot.HEAD).isEmpty() && s.getEquippedStack(EquipmentSlot.MAINHAND).isEmpty()
+                      && s.getEquippedStack(EquipmentSlot.OFFHAND).isEmpty() && s.getEquippedStack(EquipmentSlot.CHEST).isEmpty()
+                      && s.getEquippedStack(EquipmentSlot.LEGS).isEmpty() && s.getEquippedStack(EquipmentSlot.FEET).isEmpty();
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/config/MaliPulseConfig.java
+          package dev.malipulse.config;
+          import com.google.gson.*;
+          import net.fabricmc.loader.api.FabricLoader;
+          import java.io.*;
+          public class MaliPulseConfig {
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+              private static final File FILE = new File(FabricLoader.getInstance().getConfigDir().toFile(), "malipulse.json");
+              public boolean enableScoreboardCache = true, enableTextWidthCache = true, enableMobAnimationThrottling = true;
+              public boolean stripHologramClientTicks = true, bypassInvisibleArmorStandModel = true, simplifyDistantItemDrops = true;
+              public boolean paceTargetRaycast = true, throttleDistantHeadPackets = true;
+              public int scoreboardUpdateIntervalTicks = 10, mobMidAnimationDistance = 12, mobStaticLimbDistance = 24, entityShadowDistance = 12;
+              public int hologramRenderDistance = 24, glintRenderDistance = 8, skullOverlayDistance = 8, itemDropSimpleDistance = 10;
+              public int maxSameSoundPerTick = 3, maxParticlesPerTick = 60, maxParticleDistance = 24, distantPacketRange = 24;
+              public static MaliPulseConfig load() {
+                  if (FILE.exists()) try (FileReader r = new FileReader(FILE)) { MaliPulseConfig c = GSON.fromJson(r, MaliPulseConfig.class); if (c != null) return c; } catch (Exception ignored) {}
+                  MaliPulseConfig c = new MaliPulseConfig(); c.save(); return c;
+              }
+              public void save() { try (FileWriter w = new FileWriter(FILE)) { GSON.toJson(this, w); } catch (Exception ignored) {} }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/config/MaliPulseConfigScreen.java
+          package dev.malipulse.config;
+          import dev.malipulse.MaliPulseClient;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.*;
+          import net.minecraft.client.options.*;
+          import net.minecraft.client.util.math.MatrixStack;
+          import net.minecraft.text.LiteralText;
+          public class MaliPulseConfigScreen extends Screen {
+              private final Screen parent; private ButtonListWidget list;
+              public MaliPulseConfigScreen(Screen parent) { super(new LiteralText("MaliPulse — Оптимизация FPS и Микрофризов")); this.parent = parent; }
+              @Override protected void init() {
+                  MaliPulseConfig c = MaliPulseClient.CONFIG;
+                  this.list = new ButtonListWidget(this.client, this.width, this.height, 32, this.height - 32, 25);
+                  this.list.addSingleOptionEntry(new BooleanOption("Кэш Скорборда (без скрытия)", g -> c.enableScoreboardCache, (g, v) -> c.enableScoreboardCache = v));
+                  this.list.addSingleOptionEntry(new DoubleOption("Интервал Скорборда", 2, 40, 1, g -> (double) c.scoreboardUpdateIntervalTicks, (g, v) -> c.scoreboardUpdateIntervalTicks = v.intValue(), (g, o) -> new LiteralText("Интервал Скорборда: " + c.scoreboardUpdateIntervalTicks + " тик.")));
+                  this.list.addSingleOptionEntry(new BooleanOption("LRU-Кэш текста и RGB-градиентов", g -> c.enableTextWidthCache, (g, v) -> c.enableTextWidthCache = v));
+                  this.list.addSingleOptionEntry(new BooleanOption("Урезать анимации ВСЕХ мобов вдали", g -> c.enableMobAnimationThrottling, (g, v) -> c.enableMobAnimationThrottling = v));
+                  this.list.addSingleOptionEntry(new DoubleOption("Упрощение анимаций мобов", 4, 48, 1, g -> (double) c.mobMidAnimationDistance, (g, v) -> c.mobMidAnimationDistance = v.intValue(), (g, o) -> new LiteralText("Упрощение анимаций: > " + c.mobMidAnimationDistance + " бл.")));
+                  this.list.addSingleOptionEntry(new DoubleOption("Стоп качания рук/ног мобов", 8, 64, 1, g -> (double) c.mobStaticLimbDistance, (g, v) -> c.mobStaticLimbDistance = v.intValue(), (g, o) -> new LiteralText("Стоп конечностей: > " + c.mobStaticLimbDistance + " бл.")));
+                  this.list.addSingleOptionEntry(new DoubleOption("Дальность теней мобов", 0, 32, 1, g -> (double) c.entityShadowDistance, (g, v) -> c.entityShadowDistance = v.intValue(), (g, o) -> new LiteralText("Тени под мобами: " + c.entityShadowDistance + " бл.")));
+                  this.list.addSingleOptionEntry(new BooleanOption("Откл. тикинг пустых голограмм", g -> c.stripHologramClientTicks, (g, v) -> c.stripHologramClientTicks = v));
+                  this.list.addSingleOptionEntry(new BooleanOption("Байпас 3D-модели голограмм", g -> c.bypassInvisibleArmorStandModel, (g, v) -> c.bypassInvisibleArmorStandModel = v));
+                  this.list.addSingleOptionEntry(new DoubleOption("Дальность голограмм", 4, 64, 1, g -> (double) c.hologramRenderDistance, (g, v) -> c.hologramRenderDistance = v.intValue(), (g, o) -> new LiteralText("Дальность голограмм: " + c.hologramRenderDistance + " бл.")));
+                  this.list.addSingleOptionEntry(new DoubleOption("Свечение чар (Glint) других", 0, 32, 1, g -> (double) c.glintRenderDistance, (g, v) -> c.glintRenderDistance = v.intValue(), (g, o) -> new LiteralText("Чары на других: " + c.glintRenderDistance + " бл.")));
+                  this.list.addSingleOptionEntry(new DoubleOption("3D-слой голов и сфер", 2, 32, 1, g -> (double) c.skullOverlayDistance, (g, v) -> c.skullOverlayDistance = v.intValue(), (g, o) -> new LiteralText("3D-слой сфер: " + c.skullOverlayDistance + " бл.")));
+                  this.list.addSingleOptionEntry(new BooleanOption("Упрощать пачки лута вдали", g -> c.simplifyDistantItemDrops, (g, v) -> c.simplifyDistantItemDrops = v));
+                  this.list.addSingleOptionEntry(new BooleanOption("Оптимизация Raycast прицела", g -> c.paceTargetRaycast, (g, v) -> c.paceTargetRaycast = v));
+                  this.list.addSingleOptionEntry(new DoubleOption("Лимит звука в тик", 1, 15, 1, g -> (double) c.maxSameSoundPerTick, (g, v) -> c.maxSameSoundPerTick = v.intValue(), (g, o) -> new LiteralText("Лимит звука/тик: " + c.maxSameSoundPerTick)));
+                  this.list.addSingleOptionEntry(new DoubleOption("Лимит частиц в тик", 10, 200, 5, g -> (double) c.maxParticlesPerTick, (g, v) -> c.maxParticlesPerTick = v.intValue(), (g, o) -> new LiteralText("Лимит частиц/тик: " + c.maxParticlesPerTick)));
+                  this.list.addSingleOptionEntry(new DoubleOption("Дальность частиц", 6, 64, 2, g -> (double) c.maxParticleDistance, (g, v) -> c.maxParticleDistance = v.intValue(), (g, o) -> new LiteralText("Дальность частиц: " + c.maxParticleDistance + " бл.")));
+                  this.list.addSingleOptionEntry(new BooleanOption("Фильтр пакетов голов вдали", g -> c.throttleDistantHeadPackets, (g, v) -> c.throttleDistantHeadPackets = v));
+                  this.children.add(this.list);
+                  this.addButton(new ButtonWidget(this.width / 2 - 100, this.height - 27, 200, 20, new LiteralText("Сохранить и Готово"), b -> { c.save(); if (this.client != null) this.client.openScreen(this.parent); }));
+              }
+              @Override public void onClose() { MaliPulseClient.CONFIG.save(); if (this.client != null) this.client.openScreen(this.parent); }
+              @Override public void render(MatrixStack m, int x, int y, float d) { this.renderBackground(m); this.list.render(m, x, y, d); drawCenteredText(m, this.textRenderer, this.title, this.width / 2, 12, 0xFFFFFF); super.render(m, x, y, d); }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/config/MaliPulseModMenu.java
+          package dev.malipulse.config;
+          import com.terraformersmc.modmenu.api.*;
+          public class MaliPulseModMenu implements ModMenuApi { @Override public ConfigScreenFactory<?> getModConfigScreenFactory() { return MaliPulseConfigScreen::new; } }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/mixin/InGameHudMixin.java
+          package dev.malipulse.mixin;
+          import com.google.common.collect.*;
+          import dev.malipulse.MaliPulseClient;
+          import dev.malipulse.util.RenderContext;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.font.TextRenderer;
+          import net.minecraft.client.gui.DrawableHelper;
+          import net.minecraft.client.gui.hud.InGameHud;
+          import net.minecraft.client.util.math.MatrixStack;
+          import net.minecraft.scoreboard.*;
+          import net.minecraft.text.*;
+          import net.minecraft.util.Formatting;
+          import org.spongepowered.asm.mixin.*;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          import java.util.*;
+          import java.util.stream.Collectors;
+          @Mixin(value = InGameHud.class, priority = 1100)
+          public abstract class InGameHudMixin extends DrawableHelper {
+              @Shadow @Final private MinecraftClient client; @Shadow private int scaledWidth, scaledHeight; @Shadow public abstract TextRenderer getFontRenderer();
+              @Inject(method = "renderScoreboardSidebar", at = @At("HEAD"), cancellable = true)
+              private void malipulse$sb(MatrixStack matrices, ScoreboardObjective objective, CallbackInfo ci) {
+                  if (!MaliPulseClient.CONFIG.enableScoreboardCache || this.client.world == null) return;
+                  long tick = this.client.world.getTime(); TextRenderer tr = this.getFontRenderer();
+                  if (RenderContext.lastObjective != objective || tick - RenderContext.lastScoreboardUpdateTick >= MaliPulseClient.CONFIG.scoreboardUpdateIntervalTicks || RenderContext.CACHED_SCOREBOARD_LINES.isEmpty()) {
+                      RenderContext.lastScoreboardUpdateTick = tick; RenderContext.lastObjective = objective; RenderContext.CACHED_SCOREBOARD_LINES.clear();
+                      Scoreboard sb = objective.getScoreboard();
+                      List<ScoreboardPlayerScore> list = sb.getAllPlayerScores(objective).stream().filter(s -> s.getPlayerName() != null && !s.getPlayerName().startsWith("#")).collect(Collectors.toList());
+                      Collection<ScoreboardPlayerScore> scores = list.size() > 15 ? Lists.newArrayList(Iterables.skip(list, list.size() - 15)) : list;
+                      Text title = objective.getDisplayName(); RenderContext.cachedScoreboardTitle = title.asOrderedText();
+                      int maxW = tr.getWidth(title), colonW = tr.getWidth(": ");
+                      for (ScoreboardPlayerScore s : scores) {
+                          MutableText name = Team.modifyText(sb.getPlayerTeam(s.getPlayerName()), new LiteralText(s.getPlayerName()));
+                          String sc = Formatting.RED + "" + s.getScore(); int sw = tr.getWidth(sc);
+                          maxW = Math.max(maxW, tr.getWidth(name) + (sw > 0 ? colonW + sw : 0));
+                          RenderContext.CACHED_SCOREBOARD_LINES.add(new RenderContext.CachedScoreLine(name.asOrderedText(), sc, sw));
+                      }
+                      RenderContext.cachedScoreboardMaxWidth = maxW;
+                  }
+                  int n = RenderContext.CACHED_SCOREBOARD_LINES.size(); if (n == 0) { ci.cancel(); return; }
+                  int bY = this.scaledHeight / 2 + (n * 9) / 3, lX = this.scaledWidth - RenderContext.cachedScoreboardMaxWidth - 3, rX = this.scaledWidth - 1, tY = bY - n * 9;
+                  fill(matrices, lX - 2, tY - 10, rX, tY - 1, this.client.options.getTextBackgroundColor(0.4F));
+                  fill(matrices, lX - 2, tY - 1, rX, bY, this.client.options.getTextBackgroundColor(0.3F));
+                  if (RenderContext.cachedScoreboardTitle != null) tr.draw(matrices, RenderContext.cachedScoreboardTitle, (float)(lX + RenderContext.cachedScoreboardMaxWidth / 2 - tr.getWidth(RenderContext.cachedScoreboardTitle) / 2), (float)(tY - 9), -1);
+                  for (int i = 0; i < n; i++) {
+                      RenderContext.CachedScoreLine ln = RenderContext.CACHED_SCOREBOARD_LINES.get(i); int y = bY - (n - i) * 9;
+                      tr.draw(matrices, ln.name, (float)lX, (float)y, -1); tr.draw(matrices, ln.scoreStr, (float)(rX - ln.scoreWidth), (float)y, -1);
+                  }
+                  ci.cancel();
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/mixin/TextRendererMixin.java
+          package dev.malipulse.mixin;
+          import com.mojang.blaze3d.systems.RenderSystem;
+          import dev.malipulse.MaliPulseClient;
+          import dev.malipulse.util.RenderContext;
+          import net.minecraft.client.font.TextRenderer;
+          import net.minecraft.text.StringVisitable;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+                    @Mixin(TextRenderer.class)
+          public class TextRendererMixin {
+              @Inject(method = "getWidth(Lnet/minecraft/text/StringVisitable;)I", at = @At("HEAD"), cancellable = true)
+              private void malipulse$gw1(StringVisitable t, CallbackInfoReturnable<Integer> cir) { if (MaliPulseClient.CONFIG.enableTextWidthCache && t != null && RenderSystem.isOnRenderThread()) { int c = RenderContext.VISITABLE_WIDTH_CACHE.getAndMoveToFirst(t); if (c != -1) cir.setReturnValue(c); } }
+              @Inject(method = "getWidth(Lnet/minecraft/text/StringVisitable;)I", at = @At("RETURN"))
+              private void malipulse$sw1(StringVisitable t, CallbackInfoReturnable<Integer> cir) { if (MaliPulseClient.CONFIG.enableTextWidthCache && t != null && RenderSystem.isOnRenderThread()) { if (RenderContext.VISITABLE_WIDTH_CACHE.size() >= 512) RenderContext.VISITABLE_WIDTH_CACHE.removeLastInt(); RenderContext.VISITABLE_WIDTH_CACHE.putAndMoveToFirst(t, cir.getReturnValueI()); } }
+              @Inject(method = "getWidth(Ljava/lang/String;)I", at = @At("HEAD"), cancellable = true)
+              private void malipulse$gw2(String t, CallbackInfoReturnable<Integer> cir) { if (MaliPulseClient.CONFIG.enableTextWidthCache && t != null && RenderSystem.isOnRenderThread()) { int c = RenderContext.STRING_WIDTH_CACHE.getAndMoveToFirst(t); if (c != -1) cir.setReturnValue(c); } }
+              @Inject(method = "getWidth(Ljava/lang/String;)I", at = @At("RETURN"))
+              private void malipulse$sw2(String t, CallbackInfoReturnable<Integer> cir) { if (MaliPulseClient.CONFIG.enableTextWidthCache && t != null && RenderSystem.isOnRenderThread()) { if (RenderContext.STRING_WIDTH_CACHE.size() >= 512) RenderContext.STRING_WIDTH_CACHE.removeLastInt(); RenderContext.STRING_WIDTH_CACHE.putAndMoveToFirst(t, cir.getReturnValueI()); } }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/mixin/LivingEntityRendererMixin.java
+          package dev.malipulse.mixin;
+          import dev.malipulse.MaliPulseClient;
+          import dev.malipulse.util.RenderContext;
+          import net.minecraft.client.render.VertexConsumerProvider;
+          import net.minecraft.client.render.entity.*;
+          import net.minecraft.client.render.entity.model.EntityModel;
+          import net.minecraft.client.util.math.MatrixStack;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.entity.decoration.ArmorStandEntity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.*;
+          @Mixin(LivingEntityRenderer.class)
+          public abstract class LivingEntityRendererMixin<T extends LivingEntity, M extends EntityModel<T>> extends EntityRenderer<T> {
+              private float sL, sLL; private boolean modL;
+              protected LivingEntityRendererMixin(EntityRenderDispatcher d) { super(d); }
+              @Inject(method = "render(Lnet/minecraft/entity/LivingEntity;FFLnet/minecraft/client/util/math/MatrixStack;Lnet/minecraft/client/render/VertexConsumerProvider;I)V", at = @At("HEAD"), cancellable = true)
+              private void malipulse$rh(T e, float yaw, float td, MatrixStack m, VertexConsumerProvider vc, int l, CallbackInfo ci) {
+                  this.modL = false;
+                  if (MaliPulseClient.CONFIG.bypassInvisibleArmorStandModel && e instanceof ArmorStandEntity && RenderContext.isPureTextHologram((ArmorStandEntity) e)) {
+                      double d = MaliPulseClient.CONFIG.hologramRenderDistance;
+                      if (RenderContext.currentEntityDistSq <= d * d && this.hasLabel(e)) this.renderLabelIfPresent(e, e.getDisplayName(), m, vc, l);
+                      ci.cancel(); return;
+                  }
+                  if (MaliPulseClient.CONFIG.enableMobAnimationThrottling && RenderContext.isRenderingOtherEntity) {
+                      double sd = MaliPulseClient.CONFIG.mobStaticLimbDistance, md = MaliPulseClient.CONFIG.mobMidAnimationDistance;
+                      if (RenderContext.currentEntityDistSq > sd * sd) { sL = e.limbDistance; sLL = e.lastLimbDistance; e.limbDistance = 0F; e.lastLimbDistance = 0F; modL = true; }
+                      else if (RenderContext.currentEntityDistSq > md * md) { sL = e.limbDistance; sLL = e.lastLimbDistance; e.limbDistance *= 0.5F; e.lastLimbDistance = e.limbDistance; modL = true; }
+                  }
+              }
+              @Inject(method = "render(Lnet/minecraft/entity/LivingEntity;FFLnet/minecraft/client/util/math/MatrixStack;Lnet/minecraft/client/render/VertexConsumerProvider;I)V", at = @At("RETURN"))
+              private void malipulse$rr(T e, float yaw, float td, MatrixStack m, VertexConsumerProvider vc, int l, CallbackInfo ci) { if (modL) { e.limbDistance = sL; e.lastLimbDistance = sLL; modL = false; } }
+              @Inject(method = "getAnimationProgress", at = @At("HEAD"), cancellable = true)
+              private void malipulse$ap(T e, float td, CallbackInfoReturnable<Float> cir) {
+                  if (MaliPulseClient.CONFIG.enableMobAnimationThrottling && RenderContext.isRenderingOtherEntity) {
+                      double sd = MaliPulseClient.CONFIG.mobStaticLimbDistance, md = MaliPulseClient.CONFIG.mobMidAnimationDistance;
+                      if (RenderContext.currentEntityDistSq > sd * sd) cir.setReturnValue((float)((e.age >> 3) << 3));
+                      else if (RenderContext.currentEntityDistSq > md * md) cir.setReturnValue((float)((e.age >> 1) << 1));
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/mixin/EntityRenderDispatcherMixin.java
+          package dev.malipulse.mixin;
+          import dev.malipulse.MaliPulseClient;
+          import dev.malipulse.util.RenderContext;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.render.*;
+          import net.minecraft.client.render.entity.EntityRenderDispatcher;
+          import net.minecraft.client.util.math.MatrixStack;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.decoration.ArmorStandEntity;
+          import net.minecraft.world.WorldView;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.*;
+          @Mixin(EntityRenderDispatcher.class)
+          public class EntityRenderDispatcherMixin {
+              @Inject(method = "shouldRender", at = @At("HEAD"), cancellable = true)
+              private <E extends Entity> void malipulse$sr(E e, Frustum f, double x, double y, double z, CallbackInfoReturnable<Boolean> cir) {
+                  if (e instanceof ArmorStandEntity && RenderContext.isPureTextHologram((ArmorStandEntity) e)) {
+                      double d = MaliPulseClient.CONFIG.hologramRenderDistance; if (e.squaredDistanceTo(x, y, z) > d * d) cir.setReturnValue(false);
+                  }
+              }
+              @Inject(method = "render", at = @At("HEAD"))
+              private <E extends Entity> void malipulse$rh(E e, double x, double y, double z, float yaw, float td, MatrixStack m, VertexConsumerProvider vc, int l, CallbackInfo ci) {
+                  RenderContext.currentEntityDistSq = x * x + y * y + z * z; MinecraftClient c = MinecraftClient.getInstance(); RenderContext.isRenderingOtherEntity = (c.player == null || e != c.player);
+              }
+              @Inject(method = "render", at = @At("RETURN"))
+              private <E extends Entity> void malipulse$rr(E e, double x, double y, double z, float yaw, float td, MatrixStack m, VertexConsumerProvider vc, int l, CallbackInfo ci) { RenderContext.isRenderingOtherEntity = false; }
+              @Inject(method = "renderShadow", at = @At("HEAD"), cancellable = true)
+              private static void malipulse$sh(MatrixStack m, VertexConsumerProvider vc, Entity e, float op, float td, WorldView w, float r, CallbackInfo ci) {
+                  double d = MaliPulseClient.CONFIG.entityShadowDistance; if (RenderContext.currentEntityDistSq > d * d) ci.cancel();
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/mixin/ItemEntityRendererMixin.java
+          package dev.malipulse.mixin;
+          import dev.malipulse.MaliPulseClient;
+          import dev.malipulse.util.RenderContext;
+          import net.minecraft.client.render.entity.ItemEntityRenderer;
+          import net.minecraft.item.ItemStack;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+          @Mixin(ItemEntityRenderer.class)
+          public class ItemEntityRendererMixin {
+              @Inject(method = "getRenderedAmount", at = @At("HEAD"), cancellable = true)
+              private void malipulse$ra(ItemStack s, CallbackInfoReturnable<Integer> cir) {
+                  double d = MaliPulseClient.CONFIG.itemDropSimpleDistance;
+                  if (MaliPulseClient.CONFIG.simplifyDistantItemDrops && RenderContext.currentEntityDistSq > d * d) cir.setReturnValue(1);
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/mixin/ClientWorldMixin.java
+          package dev.malipulse.mixin;
+          import dev.malipulse.MaliPulseClient;
+          import dev.malipulse.util.RenderContext;
+          import net.minecraft.client.world.ClientWorld;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.decoration.ArmorStandEntity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          @Mixin(ClientWorld.class)
+          public class ClientWorldMixin {
+              @Inject(method = "tickEntity", at = @At("HEAD"), cancellable = true)
+              private void malipulse$te(Entity e, CallbackInfo ci) {
+                  if (MaliPulseClient.CONFIG.stripHologramClientTicks && e instanceof ArmorStandEntity && RenderContext.isPureTextHologram((ArmorStandEntity) e)) {
+                      e.prevX = e.getX(); e.prevY = e.getY(); e.prevZ = e.getZ(); ci.cancel();
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/mixin/ItemRendererMixin.java
+          package dev.malipulse.mixin;
+          import dev.malipulse.MaliPulseClient;
+          import dev.malipulse.util.RenderContext;
+          import net.minecraft.client.render.*;
+          import net.minecraft.client.render.item.ItemRenderer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+          @Mixin(ItemRenderer.class)
+          public class ItemRendererMixin {
+              @Inject(method = {"getArmorGlintConsumer", "getItemGlintConsumer", "getDirectItemGlintConsumer"}, at = @At("HEAD"), cancellable = true)
+              private static void malipulse$gl(VertexConsumerProvider p, RenderLayer l, boolean s, boolean g, CallbackInfoReturnable<VertexConsumer> cir) {
+                  double d = MaliPulseClient.CONFIG.glintRenderDistance;
+                  if (g && RenderContext.isRenderingOtherEntity && RenderContext.currentEntityDistSq > d * d) cir.setReturnValue(p.getBuffer(l));
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/mixin/SkullOverlayEntityModelMixin.java
+          package dev.malipulse.mixin;
+          import dev.malipulse.MaliPulseClient;
+          import dev.malipulse.util.RenderContext;
+          import net.minecraft.client.render.VertexConsumer;
+          import net.minecraft.client.render.entity.model.*;
+          import net.minecraft.client.util.math.MatrixStack;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          @Mixin(SkullOverlayEntityModel.class)
+          public class SkullOverlayEntityModelMixin extends SkullEntityModel {
+              @Inject(method = "render", at = @At("HEAD"), cancellable = true)
+              private void malipulse$sk(MatrixStack m, VertexConsumer v, int l, int o, float r, float g, float b, float a, CallbackInfo ci) {
+                  double d = MaliPulseClient.CONFIG.skullOverlayDistance;
+                  if (RenderContext.isRenderingOtherEntity && RenderContext.currentEntityDistSq > d * d) { super.render(m, v, l, o, r, g, b, a); ci.cancel(); }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/mixin/GameRendererMixin.java
+          package dev.malipulse.mixin;
+          import dev.malipulse.MaliPulseClient;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.render.GameRenderer;
+          import net.minecraft.entity.Entity;
+          import org.spongepowered.asm.mixin.*;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          @Mixin(GameRenderer.class)
+          public class GameRendererMixin {
+              @Shadow @Final private MinecraftClient client; private long lT = -1; private float lY, lP;
+              @Inject(method = "updateTargetedEntity", at = @At("HEAD"), cancellable = true)
+              private void malipulse$rc(float td, CallbackInfo ci) {
+                  if (!MaliPulseClient.CONFIG.paceTargetRaycast || client.world == null) return;
+                  Entity c = client.getCameraEntity(); if (c == null) return;
+                  long t = client.world.getTime();
+                  if (t == lT && Math.abs(c.yaw - lY) < 0.5F && Math.abs(c.pitch - lP) < 0.5F && client.crosshairTarget != null) { ci.cancel(); return; }
+                  lT = t; lY = c.yaw; lP = c.pitch;
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/mixin/ClientPlayNetworkHandlerMixin.java
+          package dev.malipulse.mixin;
+          import dev.malipulse.MaliPulseClient;
+          import dev.malipulse.util.RenderContext;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayNetworkHandler;
+          import net.minecraft.client.world.ClientWorld;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.network.packet.s2c.play.*;
+          import net.minecraft.util.Identifier;
+          import org.spongepowered.asm.mixin.*;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          @Mixin(ClientPlayNetworkHandler.class)
+          public class ClientPlayNetworkHandlerMixin {
+              @Shadow private MinecraftClient client; @Shadow private ClientWorld world;
+              @Inject(method = "onPlaySound", at = @At("HEAD"), cancellable = true)
+              private void malipulse$ps(PlaySoundS2CPacket p, CallbackInfo ci) {
+                  if (client == null || !client.isOnThread() || world == null || p.getSound() == null) return;
+                  long t = world.getTime(); if (t != RenderContext.lastSoundTick) { RenderContext.lastSoundTick = t; RenderContext.SOUND_COUNTS.clear(); }
+                  Identifier id = p.getSound().getId(); int c = RenderContext.SOUND_COUNTS.getOrDefault(id, 0);
+                  if (c >= MaliPulseClient.CONFIG.maxSameSoundPerTick) { ci.cancel(); return; }
+                  RenderContext.SOUND_COUNTS.put(id, c + 1);
+              }
+              @Inject(method = "onEntitySetHeadYaw", at = @At("HEAD"), cancellable = true)
+              private void malipulse$hy(EntitySetHeadYawS2CPacket p, CallbackInfo ci) {
+                  if (!MaliPulseClient.CONFIG.throttleDistantHeadPackets || client == null || !client.isOnThread() || world == null || client.player == null) return;
+                  if ((world.getTime() & 3) != 0) {
+                      Entity e = p.getEntity(world); double d = MaliPulseClient.CONFIG.distantPacketRange;
+                      if (e != null && e != client.player && e.squaredDistanceTo(client.player) > d * d) ci.cancel();
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/dev/malipulse/mixin/ParticleManagerMixin.java
+          package dev.malipulse.mixin;
+          import com.mojang.blaze3d.systems.RenderSystem;
+          import dev.malipulse.MaliPulseClient;
+          import dev.malipulse.util.RenderContext;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.particle.*;
+          import net.minecraft.client.world.ClientWorld;
+          import net.minecraft.particle.ParticleEffect;
+          import org.spongepowered.asm.mixin.*;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+          @Mixin(ParticleManager.class)
+          public class ParticleManagerMixin {
+              @Shadow protected ClientWorld world;
+              @Inject(method = "addParticle(Lnet/minecraft/particle/ParticleEffect;DDDDDD)Lnet/minecraft/client/particle/Particle;", at = @At("HEAD"), cancellable = true)
+              private void malipulse$ap(ParticleEffect p, double x, double y, double z, double vx, double vy, double vz, CallbackInfoReturnable<Particle> cir) {
+                  if (world == null || !RenderSystem.isOnRenderThread()) return;
+                  MinecraftClient c = MinecraftClient.getInstance(); double d = MaliPulseClient.CONFIG.maxParticleDistance;
+                  if (c.player != null && c.player.squaredDistanceTo(x, y, z) > d * d) { cir.setReturnValue(null); return; }
+                  long t = world.getTime(); if (t != RenderContext.lastParticleTick) { RenderContext.lastParticleTick = t; RenderContext.particlesThisTick = 0; }
+                  if (RenderContext.particlesThisTick >= MaliPulseClient.CONFIG.maxParticlesPerTick) { cir.setReturnValue(null); return; }
+                  RenderContext.particlesThisTick++;
+              }
+          }
+          EOF
+
+          cp -r src/stub/java/* src/main/java/
+          cat << 'EOF' > build.gradle
+          plugins { id 'fabric-loom' version '1.6.12' }
+          version = '1.0.0'
+          group = 'dev.malipulse'
+          base { archivesName = 'malipulse-fabric-1.16.5' }
+          repositories {
+              maven { url "https://maven.fabricmc.net/" }
+              mavenCentral()
+          }
+          dependencies {
+              minecraft "com.mojang:minecraft:1.16.5"
+              mappings "net.fabricmc:yarn:1.16.5+build.10:v2"
+              modImplementation "net.fabricmc:fabric-loader:0.15.11"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:0.42.0+1.16"
+          }
+          tasks.withType(JavaCompile).configureEach {
+              it.options.encoding = "UTF-8"
+              it.options.release = 8
+          }
+          jar {
+              exclude 'com/terraformersmc/**'
+          }
+          EOF
+
+          gradle build --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: malipulse-fabric-1.16.5
+          path: modbuild/build/libs/malipulse-fabric-1.16.5-1.0.0.jar
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: "MaliPulse Optimizer v1.0.0"
+          files: modbuild/build/libs/malipulse-fabric-1.16.5-1.0.0.jar
+          
